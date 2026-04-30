@@ -138,7 +138,7 @@ if uploaded_file is not None:
     max_velocity = np.nanmax(velocity)
     time_max_velocity = t[np.nanargmax(velocity)]
 
-    path_length = np.trapz(velocity, t)
+    path_length = np.trapezoid(velocity, t)
 
     results = pd.DataFrame({
         "Métrica": [
