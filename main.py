@@ -61,6 +61,8 @@ if uploaded_file is not None:
     x = x[order]
     y = y[order]
 
+    t = t / 1000.0
+
     st.sidebar.header("Configurações")
 
     usar_filtro = st.sidebar.checkbox("Aplicar filtro passa-baixa", value=True)
