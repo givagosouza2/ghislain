@@ -1,223 +1,230 @@
+# app.py
+
 import streamlit as st
-import numpy as np
 import pandas as pd
+import numpy as np
 import matplotlib.pyplot as plt
-from sklearn.linear_model import LinearRegression
+from scipy.signal import butter, filtfilt
+from scipy.stats import linregress
 
-st.set_page_config(page_title="Análise do Beta do Movimento", layout="wide")
+st.set_page_config(layout="wide")
 
-st.title("Análise do β da Lei da Potência")
-st.write("Cálculo do expoente β a partir de coordenadas X, Y e tempo.")
+st.title("Análise de Movimento: duração, velocidade e covariação velocidade-curvatura")
 
-uploaded_file = st.file_uploader("Importe o arquivo CSV", type=["csv", "txt"])
+st.markdown("""
+Este aplicativo calcula métricas cinemáticas a partir de coordenadas espaciais 2D:
 
-def moving_average(signal, window=9):
-    return (
-        pd.Series(signal)
-        .rolling(window=window, center=True, min_periods=1)
-        .mean()
-        .values
-    )
+- Movement duration
+- Velocidade média
+- Velocidade máxima
+- Curvatura
+- Raio de curvatura
+- Relação velocidade-curvatura
+- Expoente β da power law
+""")
+
+uploaded_file = st.file_uploader("Carregue um arquivo CSV ou TXT com colunas de tempo, x e y", type=["csv", "txt"])
 
 if uploaded_file is not None:
 
-    df = pd.read_csv(uploaded_file)
+    sep = st.selectbox("Separador do arquivo", ["Automático", ",", ";", "\t", "espaço"])
+
+    if sep == "Automático":
+        df = pd.read_csv(uploaded_file, sep=None, engine="python")
+    elif sep == "espaço":
+        df = pd.read_csv(uploaded_file, sep=r"\s+", engine="python")
+    else:
+        df = pd.read_csv(uploaded_file, sep=sep)
 
     st.subheader("Pré-visualização dos dados")
     st.dataframe(df.head())
 
-    colunas = df.columns.tolist()
+    cols = df.columns.tolist()
 
-    col1, col2, col3 = st.columns(3)
+    col_t = st.selectbox("Coluna do tempo", cols)
+    col_x = st.selectbox("Coluna X", cols)
+    col_y = st.selectbox("Coluna Y", cols)
+
+    t = df[col_t].to_numpy(dtype=float)
+    x = df[col_x].to_numpy(dtype=float)
+    y = df[col_y].to_numpy(dtype=float)
+
+    # Remove NaN
+    mask = np.isfinite(t) & np.isfinite(x) & np.isfinite(y)
+    t = t[mask]
+    x = x[mask]
+    y = y[mask]
+
+    # Ordena pelo tempo
+    order = np.argsort(t)
+    t = t[order]
+    x = x[order]
+    y = y[order]
+
+    st.sidebar.header("Configurações")
+
+    usar_filtro = st.sidebar.checkbox("Aplicar filtro passa-baixa", value=True)
+    cutoff = st.sidebar.number_input("Frequência de corte do filtro (Hz)", value=5.0, min_value=0.01)
+    ordem = st.sidebar.number_input("Ordem do filtro Butterworth", value=4, min_value=1, max_value=8)
+
+    # Frequência de amostragem estimada
+    dt = np.median(np.diff(t))
+    fs = 1 / dt
+
+    st.sidebar.write(f"Frequência estimada: {fs:.2f} Hz")
+
+    if usar_filtro:
+        nyq = fs / 2
+        if cutoff < nyq:
+            b, a = butter(ordem, cutoff / nyq, btype="low")
+            x_f = filtfilt(b, a, x)
+            y_f = filtfilt(b, a, y)
+        else:
+            st.warning("A frequência de corte deve ser menor que a frequência de Nyquist.")
+            x_f, y_f = x, y
+    else:
+        x_f, y_f = x, y
+
+    # Derivadas
+    dx = np.gradient(x_f, t)
+    dy = np.gradient(y_f, t)
+
+    ddx = np.gradient(dx, t)
+    ddy = np.gradient(dy, t)
+
+    # Velocidade tangencial
+    velocity = np.sqrt(dx**2 + dy**2)
+
+    # Aceleração
+    acceleration = np.sqrt(ddx**2 + ddy**2)
+
+    # Curvatura: kappa = |x'y'' - y'x''| / (x'^2 + y'^2)^(3/2)
+    numerator = np.abs(dx * ddy - dy * ddx)
+    denominator = (dx**2 + dy**2)**1.5
+
+    curvature = np.divide(
+        numerator,
+        denominator,
+        out=np.full_like(numerator, np.nan),
+        where=denominator > 1e-12
+    )
+
+    radius = 1 / curvature
+
+    # Remove valores ruins para regressão
+    valid = (
+        np.isfinite(velocity) &
+        np.isfinite(curvature) &
+        (velocity > 0) &
+        (curvature > 0)
+    )
+
+    log_v = np.log(velocity[valid])
+    log_c = np.log(curvature[valid])
+
+    slope, intercept, r_value, p_value, std_err = linregress(log_c, log_v)
+
+    # Convenção:
+    # log(V) = log(K) + slope * log(curvature)
+    #
+    # Para a power law clássica:
+    # V ~ curvature^(-1/3)
+    #
+    # Assim, slope esperado ≈ -1/3.
+    beta_from_tangential_velocity = -slope
+
+    movement_duration = t[-1] - t[0]
+    mean_velocity = np.nanmean(velocity)
+    max_velocity = np.nanmax(velocity)
+    time_max_velocity = t[np.nanargmax(velocity)]
+
+    path_length = np.trapz(velocity, t)
+
+    results = pd.DataFrame({
+        "Métrica": [
+            "Movement duration",
+            "Path length",
+            "Mean velocity",
+            "Maximum velocity",
+            "Time of maximum velocity",
+            "Mean curvature",
+            "Median curvature",
+            "Mean radius of curvature",
+            "Slope log(V) vs log(curvature)",
+            "Beta estimado",
+            "R² da relação log-log",
+            "p-valor da regressão"
+        ],
+        "Valor": [
+            movement_duration,
+            path_length,
+            mean_velocity,
+            max_velocity,
+            time_max_velocity,
+            np.nanmean(curvature),
+            np.nanmedian(curvature),
+            np.nanmean(radius[np.isfinite(radius)]),
+            slope,
+            beta_from_tangential_velocity,
+            r_value**2,
+            p_value
+        ]
+    })
+
+    st.subheader("Resultados")
+    st.dataframe(results)
+
+    col1, col2 = st.columns(2)
 
     with col1:
-        time_col = st.selectbox("Coluna do tempo", colunas, index=0)
+        fig, ax = plt.subplots()
+        sc = ax.scatter(x_f, y_f, c=velocity, s=10)
+        ax.set_aspect("equal", adjustable="box")
+        ax.set_xlabel("X")
+        ax.set_ylabel("Y")
+        ax.set_title("Trajetória colorida pela velocidade")
+        plt.colorbar(sc, ax=ax, label="Velocidade")
+        st.pyplot(fig)
 
     with col2:
-        x_col = st.selectbox("Coluna X", colunas, index=1)
+        fig, ax = plt.subplots()
+        ax.plot(t, velocity)
+        ax.axvline(time_max_velocity, linestyle="--")
+        ax.set_xlabel("Tempo")
+        ax.set_ylabel("Velocidade")
+        ax.set_title("Velocidade tangencial")
+        st.pyplot(fig)
+
+    col3, col4 = st.columns(2)
 
     with col3:
-        y_col = st.selectbox("Coluna Y", colunas, index=2)
+        fig, ax = plt.subplots()
+        ax.plot(t, curvature)
+        ax.set_xlabel("Tempo")
+        ax.set_ylabel("Curvatura")
+        ax.set_title("Curvatura ao longo do tempo")
+        st.pyplot(fig)
 
-    st.sidebar.header("Parâmetros da análise")
+    with col4:
+        fig, ax = plt.subplots()
+        ax.scatter(log_c, log_v, s=10)
 
-    tempo_em_ms = st.sidebar.checkbox("Tempo está em milissegundos", value=True)
+        x_line = np.linspace(np.min(log_c), np.max(log_c), 100)
+        y_line = intercept + slope * x_line
 
-    fs = st.sidebar.number_input(
-        "Frequência de interpolação (Hz)",
-        min_value=20,
-        max_value=500,
-        value=100,
-        step=10
+        ax.plot(x_line, y_line)
+        ax.set_xlabel("log(curvatura)")
+        ax.set_ylabel("log(velocidade)")
+        ax.set_title(f"Speed-curvature covariation | slope={slope:.3f}, beta={beta_from_tangential_velocity:.3f}")
+        st.pyplot(fig)
+
+    st.subheader("Exportar resultados")
+
+    csv = results.to_csv(index=False).encode("utf-8")
+
+    st.download_button(
+        label="Baixar resultados em CSV",
+        data=csv,
+        file_name="movement_analysis_results.csv",
+        mime="text/csv"
     )
-
-    janela_suavizacao = st.sidebar.slider(
-        "Janela da média móvel",
-        min_value=3,
-        max_value=51,
-        value=9,
-        step=2
-    )
-
-    percentil_vel = st.sidebar.slider(
-        "Excluir velocidades abaixo do percentil",
-        min_value=0,
-        max_value=40,
-        value=10,
-        step=1
-    )
-
-    percentil_curv = st.sidebar.slider(
-        "Excluir curvaturas abaixo do percentil",
-        min_value=0,
-        max_value=40,
-        value=10,
-        step=1
-    )
-
-    analisar = st.button("Calcular β")
-
-    if analisar:
-
-        tempo = df[time_col].astype(float).values
-        x = df[x_col].astype(float).values
-        y = df[y_col].astype(float).values
-
-        if tempo_em_ms:
-            tempo = tempo / 1000
-
-        tempo = tempo - tempo[0]
-
-        ordem = np.argsort(tempo)
-        tempo = tempo[ordem]
-        x = x[ordem]
-        y = y[ordem]
-
-        t_uniforme = np.arange(tempo[0], tempo[-1], 1 / fs)
-
-        x_interp = np.interp(t_uniforme, tempo, x)
-        y_interp = np.interp(t_uniforme, tempo, y)
-
-        x_suave = moving_average(x_interp, janela_suavizacao)
-        y_suave = moving_average(y_interp, janela_suavizacao)
-
-        dt = 1 / fs
-
-        dx = np.gradient(x_suave, dt)
-        dy = np.gradient(y_suave, dt)
-
-        ddx = np.gradient(dx, dt)
-        ddy = np.gradient(dy, dt)
-
-        velocidade = np.sqrt(dx**2 + dy**2)
-
-        numerador = np.abs(dx * ddy - dy * ddx)
-        denominador = (dx**2 + dy**2)**1.5
-
-        curvatura = numerador / denominador
-
-        velocidade[~np.isfinite(velocidade)] = np.nan
-        curvatura[~np.isfinite(curvatura)] = np.nan
-
-        mask = (
-            np.isfinite(velocidade) &
-            np.isfinite(curvatura) &
-            (velocidade > np.nanpercentile(velocidade, percentil_vel)) &
-            (curvatura > np.nanpercentile(curvatura, percentil_curv))
-        )
-
-        v_valid = velocidade[mask]
-        k_valid = curvatura[mask]
-
-        if len(v_valid) < 10:
-            st.error("Poucos pontos válidos para estimar o β.")
-        else:
-            log_k = np.log(k_valid).reshape(-1, 1)
-            log_v = np.log(v_valid)
-
-            modelo = LinearRegression()
-            modelo.fit(log_k, log_v)
-
-            slope = modelo.coef_[0]
-            intercept = modelo.intercept_
-            r2 = modelo.score(log_k, log_v)
-            beta = -slope
-
-            st.subheader("Resultados")
-
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("β estimado", f"{beta:.3f}")
-            c2.metric("Inclinação", f"{slope:.3f}")
-            c3.metric("Intercepto", f"{intercept:.3f}")
-            c4.metric("R²", f"{r2:.3f}")
-
-            if beta < 0.4:
-                st.warning("β baixo: o movimento parece pouco aderente à lei da potência clássica.")
-            elif beta < 0.55:
-                st.info("β intermediário: há algum acoplamento entre velocidade e curvatura.")
-            else:
-                st.success("β próximo do valor clássico esperado para movimentos humanos naturais.")
-
-            col_a, col_b = st.columns(2)
-
-            with col_a:
-                fig, ax = plt.subplots(figsize=(6, 6))
-                ax.plot(x_suave, y_suave)
-                ax.set_xlabel("X")
-                ax.set_ylabel("Y")
-                ax.set_title("Trajetória do movimento")
-                ax.axis("equal")
-                ax.invert_yaxis()
-                st.pyplot(fig)
-
-            with col_b:
-                fig, ax = plt.subplots(figsize=(6, 5))
-                ax.scatter(log_k, log_v, alpha=0.5)
-
-                x_linha = np.linspace(log_k.min(), log_k.max(), 100).reshape(-1, 1)
-                y_linha = modelo.predict(x_linha)
-
-                ax.plot(x_linha, y_linha)
-                ax.set_xlabel("log(curvatura)")
-                ax.set_ylabel("log(velocidade)")
-                ax.set_title(f"Regressão log-log | β = {beta:.3f}; R² = {r2:.3f}")
-                st.pyplot(fig)
-
-            col_c, col_d = st.columns(2)
-
-            with col_c:
-                fig, ax = plt.subplots(figsize=(7, 4))
-                ax.plot(t_uniforme, velocidade)
-                ax.set_xlabel("Tempo (s)")
-                ax.set_ylabel("Velocidade")
-                ax.set_title("Velocidade tangencial")
-                st.pyplot(fig)
-
-            with col_d:
-                fig, ax = plt.subplots(figsize=(7, 4))
-                ax.plot(t_uniforme, curvatura)
-                ax.set_xlabel("Tempo (s)")
-                ax.set_ylabel("Curvatura")
-                ax.set_title("Curvatura")
-                st.pyplot(fig)
-
-            resultado = pd.DataFrame({
-                "tempo_s": t_uniforme,
-                "x_suave": x_suave,
-                "y_suave": y_suave,
-                "velocidade": velocidade,
-                "curvatura": curvatura,
-                "ponto_valido": mask
-            })
-
-            csv = resultado.to_csv(index=False).encode("utf-8")
-
-            st.download_button(
-                "Baixar resultados em CSV",
-                csv,
-                "resultado_beta_movimento.csv",
-                "text/csv"
-            )
-
-else:
-    st.info("Importe um arquivo CSV com as colunas de tempo, X e Y.")
